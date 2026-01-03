@@ -1,0 +1,136 @@
+name: Production Deploy
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types:
+      - completed
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  APP_ENV: production
+  LOG_LEVEL: ${{ vars.LOG_LEVEL || 'info' }}
+  WORKER_NAME: ${{ vars.WORKER_NAME || github.event.repository.name }}
+  WORKER_CONCURRENCY: ${{ vars.WORKER_CONCURRENCY || '4' }}
+  WORKER_POLL_INTERVAL: ${{ vars.WORKER_POLL_INTERVAL || '2s' }}
+  QUEUE_DRIVER: ${{ vars.QUEUE_DRIVER || 'memory' }}
+  REDIS_ADDR: ${{ vars.REDIS_ADDR || '' }}
+  REDIS_DB: ${{ vars.REDIS_DB || '' }}
+  REDIS_QUEUE: ${{ vars.REDIS_QUEUE || '' }}
+  REDIS_PROCESSING: ${{ vars.REDIS_PROCESSING || '' }}
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to VPS
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' }}
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Deploy container
+        uses: appleboy/ssh-action@v1.0.0
+        env:
+          IMAGE_TAG: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.event.workflow_run.head_sha }}
+          CONTAINER_NAME: ${{ github.event.repository.name }}
+          APP_ENV: ${{ env.APP_ENV }}
+          LOG_LEVEL: ${{ env.LOG_LEVEL }}
+          WORKER_NAME: ${{ env.WORKER_NAME }}
+          WORKER_CONCURRENCY: ${{ env.WORKER_CONCURRENCY }}
+          WORKER_POLL_INTERVAL: ${{ env.WORKER_POLL_INTERVAL }}
+          QUEUE_DRIVER: ${{ env.QUEUE_DRIVER }}
+          REDIS_ADDR: ${{ env.REDIS_ADDR }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD || '' }}
+          REDIS_DB: ${{ env.REDIS_DB }}
+          REDIS_QUEUE: ${{ env.REDIS_QUEUE }}
+          REDIS_PROCESSING: ${{ env.REDIS_PROCESSING }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.VPS_PORT }}
+          envs: IMAGE_TAG,CONTAINER_NAME,APP_ENV,LOG_LEVEL,WORKER_NAME,WORKER_CONCURRENCY,WORKER_POLL_INTERVAL,QUEUE_DRIVER,REDIS_ADDR,REDIS_PASSWORD,REDIS_DB,REDIS_QUEUE,REDIS_PROCESSING,GITHUB_ACTOR,GITHUB_TOKEN
+          script: |
+            set -eo pipefail
+
+            echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            docker pull "${IMAGE_TAG}"
+
+            if docker ps -a --format '{{.Names}}' | grep -w "${CONTAINER_NAME}-old" >/dev/null; then
+              docker rm -f "${CONTAINER_NAME}-old"
+            fi
+
+            if docker ps -a --format '{{.Names}}' | grep -w "${CONTAINER_NAME}" >/dev/null; then
+              docker stop "${CONTAINER_NAME}" || true
+              docker rename "${CONTAINER_NAME}" "${CONTAINER_NAME}-old" || true
+            fi
+
+            LOG_OPT=""
+            if [ -n "${LOG_LEVEL}" ] && [ "${LOG_LEVEL}" != "info" ]; then
+              LOG_OPT="-e LOG_LEVEL=${LOG_LEVEL}"
+            fi
+
+            docker run -d \
+              --name "${CONTAINER_NAME}" \
+              --restart unless-stopped \
+              --network bridge \
+              -e APP_ENV="${APP_ENV}" \
+              -e WORKER_NAME="${WORKER_NAME}" \
+              -e WORKER_CONCURRENCY="${WORKER_CONCURRENCY}" \
+              -e WORKER_POLL_INTERVAL="${WORKER_POLL_INTERVAL}" \
+              -e QUEUE_DRIVER="${QUEUE_DRIVER}" \
+              -e REDIS_ADDR="${REDIS_ADDR}" \
+              -e REDIS_PASSWORD="${REDIS_PASSWORD}" \
+              -e REDIS_DB="${REDIS_DB}" \
+              -e REDIS_QUEUE="${REDIS_QUEUE}" \
+              -e REDIS_PROCESSING="${REDIS_PROCESSING}" \
+              ${LOG_OPT} \
+              --log-driver json-file \
+              --log-opt max-size=10m \
+              --log-opt max-file=3 \
+              "${IMAGE_TAG}"
+
+            sleep 10
+
+            if docker ps --format '{{.Names}}' | grep -w "${CONTAINER_NAME}" >/dev/null; then
+              echo "Container started; cleaning up old release."
+              if docker ps -a --format '{{.Names}}' | grep -w "${CONTAINER_NAME}-old" >/dev/null; then
+                docker rm -f "${CONTAINER_NAME}-old"
+              fi
+            else
+              echo "Container failed to start; rolling back."
+              docker logs --tail=100 "${CONTAINER_NAME}" || true
+              docker rm -f "${CONTAINER_NAME}" || true
+              if docker ps -a --format '{{.Names}}' | grep -w "${CONTAINER_NAME}-old" >/dev/null; then
+                docker rename "${CONTAINER_NAME}-old" "${CONTAINER_NAME}"
+                docker start "${CONTAINER_NAME}"
+              fi
+              exit 1
+            fi
+
+      - name: Verify deployment
+        uses: appleboy/ssh-action@v1.0.0
+        env:
+          CONTAINER_NAME: ${{ github.event.repository.name }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.VPS_PORT }}
+          envs: CONTAINER_NAME
+          script: |
+            if docker ps --format '{{.Names}}' | grep -w "${CONTAINER_NAME}" >/dev/null; then
+              echo "Deployment is healthy."
+            else
+              echo "Deployment is not running."
+              docker logs --tail=100 "${CONTAINER_NAME}" || true
+              exit 1
+            fi

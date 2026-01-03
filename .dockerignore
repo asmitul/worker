@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+.env
+.env.*
+README.md
+
+**/*_test.go
+**/*.md
+
+bin/
+artifacts/
